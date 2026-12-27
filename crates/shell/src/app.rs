@@ -147,6 +147,8 @@ impl Services {
 /// How it was started.
 #[derive(Clone, Copy, Default)]
 pub struct Run {
+    pub safe: bool,
+    pub retried: bool,
     /// Beside the Windows taskbar: no keys taken, nothing hidden.
     pub trial: bool,
     /// Never take the keyboard; for automatic checks.
@@ -352,7 +354,7 @@ impl App {
             let until = Instant::now() + Duration::from_secs(10);
             a.guard = guard::State::Waiting(until);
             a.at(Tick::GuardTimeout, until);
-            guard::start(a.link.clone());
+            guard::start(a.link.clone(), run.retried);
         }
         // Everything else arrives while the bar is already there.
         wins::watch(a.link.post(Msg::Windows));
@@ -366,6 +368,9 @@ impl App {
             a.at(t, now);
         }
         a.arrived();
+        if run.safe {
+            a.say(tr("Taskbar"), tr("Recovery is unavailable. Smooth will use the Windows taskbar."));
+        }
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
         }
@@ -942,6 +947,7 @@ impl App {
                 if self.guard.accept(reply, Instant::now()) {
                     self.cancel(Tick::GuardTimeout);
                     self.take_over();
+                    let _ = crate::recovery::Marker::current().clear();
                 } else {
                     self.guard_lost();
                 }
@@ -1353,6 +1359,7 @@ impl App {
         if !self.guard.disconnect() {
             return;
         }
+        let _ = crate::recovery::Marker::current().arm();
         self.cancel(Tick::GuardTimeout);
         if self.waiting(Tick::ClipOutside) {
             self.close(false);
@@ -2287,6 +2294,9 @@ impl App {
     }
     fn leave(&mut self) {
         self.end_peek();
+        if matches!(self.guard, guard::State::Waiting(_)) {
+            let _ = crate::recovery::Marker::current().clear();
+        }
         self.screen_time();
         self.save();
         audio::stop_listening();
