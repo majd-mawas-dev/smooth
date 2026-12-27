@@ -1,7 +1,7 @@
 //! The program: one thread that waits, hears what happened, changes the state and repaints
 //! what the change touched. Between events it sleeps.
-use crate::icons::FACE;
 use crate::guard;
+use crate::icons::FACE;
 use crate::jobs::{self, Link, Loader, Msg, StatsAsk};
 use crate::overlay::{in_the_middle, Overlay, Panel, Scene, Shown, Side, Slot};
 use crate::state::*;
@@ -1329,19 +1329,18 @@ impl App {
         }
     }
     fn guard_lost(&mut self) {
-        if matches!(self.guard, guard::State::Off) {
+        if !self.guard.disconnect() {
             return;
         }
         self.cancel(Tick::GuardTimeout);
         self.cancel(Tick::Cover);
-        self.guard = guard::State::Off;
         self.take_keys();
         tray::stop();
         self.st.tray.clear();
         self.reserve();
         taskbar::give_back(Duration::ZERO);
         self.dirty |= topic::VIEW;
-        self.say(tr("Replace the taskbar"), tr("Windows did not allow it"));
+        self.say(tr("Taskbar"), tr("Recovery is unavailable. Smooth will use the Windows taskbar."));
     }
     fn take_keys(&self) {
         let g = &self.st.cfg.general;

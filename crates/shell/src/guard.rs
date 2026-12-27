@@ -28,6 +28,11 @@ impl State {
         matches!(self, Self::Watching)
     }
 
+    /// Timeout and EOF can both arrive for one launch. Relinquish control once.
+    pub fn disconnect(&mut self) -> bool {
+        !matches!(std::mem::take(self), Self::Off)
+    }
+
     /// A late watcher must never turn a trial session into a normal one.
     pub fn accept(&mut self, mut reply: impl Write, now: Instant) -> bool {
         if matches!(self, Self::Waiting(until) if now < *until) && reply.write_all(&[ACCEPT]).is_ok() {
@@ -56,11 +61,17 @@ pub fn start(link: crate::jobs::Link) {
 
 fn monitor(ready: impl FnOnce(ChildStdin)) -> io::Result<()> {
     let mut launcher = command("--guard", std::process::id())?.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let reply = launcher.stdin.take().unwrap();
     let mut pipe = launcher.stdout.take().unwrap();
+    // The intermediate process must already be gone before we take control.
+    if !launcher.wait()?.success() {
+        return Err(io::Error::other("guard launcher failed"));
+    }
+    drop(launcher);
     let mut byte = [0];
     pipe.read_exact(&mut byte)?;
     if byte == [READY] {
-        ready(launcher.stdin.take().unwrap());
+        ready(reply);
         pipe.read_exact(&mut byte)?;
     }
     Ok(())
@@ -202,6 +213,17 @@ mod tests {
             assert!(!state.accept(&mut reply, now));
             assert!(reply.is_empty());
             assert!(!state.watching());
+        }
+    }
+
+    #[test]
+    fn losing_the_watcher_is_final_and_idempotent() {
+        let now = Instant::now();
+        for mut state in [State::Waiting(now + Duration::from_secs(5)), State::Watching] {
+            assert!(state.disconnect());
+            assert!(!state.watching());
+            assert!(!state.accept(io::sink(), now));
+            assert!(!state.disconnect());
         }
     }
 
