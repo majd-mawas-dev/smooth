@@ -1056,6 +1056,13 @@ impl App {
                 st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
                 self.dirty |= topic::ICONS;
             }
+            Msg::ControlPanel(items) => {
+                if st.control_panel != items {
+                    st.control_panel = items;
+                    self.refresh_search();
+                    self.dirty |= topic::SEARCH;
+                }
+            }
             Msg::Apps(v) => {
                 if st.apps == v {
                     return;
