@@ -345,7 +345,7 @@ impl App {
         a.windows();
         a.build()?;
         if !run.trial {
-            let until = Instant::now() + Duration::from_secs(5);
+            let until = Instant::now() + Duration::from_secs(10);
             a.guard = guard::State::Waiting(until);
             a.at(Tick::GuardTimeout, until);
             guard::start(a.link.clone());

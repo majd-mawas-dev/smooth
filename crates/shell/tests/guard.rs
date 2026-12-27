@@ -23,7 +23,7 @@ fn detached_watcher_waits_for_acceptance_and_exits_on_cancellation() {
         send.send(output.read_exact(&mut byte).map(|_| byte)).unwrap();
         send.send(output.read_exact(&mut byte).map(|_| byte)).unwrap();
     });
-    let limit = Duration::from_secs(10);
+    let limit = Duration::from_secs(30);
     assert_eq!(recv.recv_timeout(limit).unwrap().unwrap(), [1]);
     assert!(launcher.wait().unwrap().success());
     assert!(recv.try_recv().is_err());
