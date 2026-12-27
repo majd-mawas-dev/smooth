@@ -1,5 +1,6 @@
 //! The program: one thread that waits, hears what happened, changes the state and repaints
 //! what the change touched. Between events it sleeps.
+use crate::guard;
 use crate::icons::FACE;
 use crate::jobs::{self, Link, Loader, Msg, StatsAsk};
 use crate::overlay::{in_the_middle, Overlay, Panel, Scene, Shown, Side, Slot};
@@ -45,6 +46,8 @@ pub enum Tick {
     /// Is anything covering a screen?
     Look,
     Cover,
+    GuardTimeout,
+    Peek,
     Tip,
     /// The pointer left a preview.
     Unhover,
@@ -52,6 +55,7 @@ pub enum Tick {
     Passing,
     /// Put what was chosen where the user was writing.
     Paste,
+    ClipOutside,
     /// The picture of a screenshot reaches the pill.
     Land,
     /// What is being dragged hangs straight again.
@@ -143,6 +147,8 @@ impl Services {
 /// How it was started.
 #[derive(Clone, Copy, Default)]
 pub struct Run {
+    pub safe: bool,
+    pub retried: bool,
     /// Beside the Windows taskbar: no keys taken, nothing hidden.
     pub trial: bool,
     /// Never take the keyboard; for automatic checks.
@@ -156,6 +162,7 @@ pub struct App {
     pub st: State,
     pub motion: Motion,
     pub run: Run,
+    pub guard: guard::State,
     pub link: Link,
     rx: Receiver<Msg>,
     host: isize,
@@ -173,6 +180,7 @@ pub struct App {
     agents_at: Option<(u64, std::time::SystemTime)>,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
+    pub peeked: Option<isize>,
     /// Where it is, on which input window.
     pub pointer: Option<(isize, f32, f32)>,
     /// Where the last event had it, on the desktop.
@@ -279,6 +287,7 @@ impl App {
             st,
             motion: Motion::default(),
             run,
+            guard: guard::State::Off,
             link,
             rx,
             host,
@@ -293,6 +302,7 @@ impl App {
             used_up: HashMap::new(),
             agents_at: None,
             hover: None,
+            peeked: None,
             pointer: None,
             last: (0, 0),
             switch_cursor: None,
@@ -340,9 +350,12 @@ impl App {
         a.look();
         a.windows();
         a.build()?;
-        // take_over reserves space after asking Explorer to hide its bar. Reserving it
-        // in build would queue a strip helper per screen ahead of that request.
-        a.take_over();
+        if !run.trial {
+            let until = Instant::now() + Duration::from_secs(10);
+            a.guard = guard::State::Waiting(until);
+            a.at(Tick::GuardTimeout, until);
+            guard::start(a.link.clone(), run.retried);
+        }
         // Everything else arrives while the bar is already there.
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
@@ -355,6 +368,9 @@ impl App {
             a.at(t, now);
         }
         a.arrived();
+        if run.safe {
+            a.say(tr("Taskbar"), tr("Recovery is unavailable. Smooth will use the Windows taskbar."));
+        }
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
         }
@@ -434,6 +450,9 @@ impl App {
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
             self.refresh(dirty);
+        }
+        if self.peeked.is_some() && self.peek_target().is_none() {
+            self.end_peek();
         }
         let now = Instant::now();
         let mut next = None::<Instant>;
@@ -591,6 +610,7 @@ impl App {
                 self.dirty |= topic::PILL | topic::NOTES;
             }
             Tick::Paste => self.go_on_pasting(),
+            Tick::ClipOutside => self.check_clip_target(),
             Tick::Land => self.land(),
             Tick::Level => self.level(),
             Tick::Windows => {
@@ -610,8 +630,14 @@ impl App {
                 self.look_around();
                 self.after(Tick::Look, 2000);
             }
-            Tick::Cover => taskbar::cover_again(),
+            Tick::GuardTimeout => self.guard_lost(),
+            Tick::Cover => {
+                if self.guard.watching() {
+                    taskbar::cover_again();
+                }
+            }
             Tick::Tip => self.show_tip(),
+            Tick::Peek => self.peek_now(),
             Tick::Unhover => {
                 if self.soft {
                     self.close(false);
@@ -792,7 +818,7 @@ impl App {
             }
             Ev::Explorer => {
                 // A new taskbar knows nothing about the old one, nor about our strips.
-                if !self.run.trial {
+                if self.guard.watching() {
                     taskbar::cover_again();
                 }
                 for s in &mut self.screens {
@@ -917,6 +943,17 @@ impl App {
     pub fn message(&mut self, m: Msg) {
         let st = &mut self.st;
         match m {
+            Msg::GuardReady(reply) => {
+                if self.guard.accept(reply, Instant::now()) {
+                    self.cancel(Tick::GuardTimeout);
+                    self.take_over();
+                    let _ = crate::recovery::Marker::current().clear();
+                } else {
+                    self.guard_lost();
+                }
+            }
+            Msg::GuardLost => self.guard_lost(),
+            Msg::Key(_) | Msg::Tray(_) if !self.guard.watching() => {}
             Msg::Key(k) => self.key(k),
             Msg::Players(players) => {
                 st.players = players;
@@ -983,6 +1020,9 @@ impl App {
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Foreground) => {
+                if self.waiting(Tick::ClipOutside) && wins::foreground() != self.before {
+                    self.close(false);
+                }
                 self.tray_foreground(false);
                 if self.game {
                     self.after(Tick::Windows, 40);
@@ -996,7 +1036,7 @@ impl App {
                 }
             }
             Msg::Windows(wins::Change::Taskbar) => {
-                if !self.run.trial {
+                if self.guard.watching() {
                     taskbar::cover();
                     self.after(Tick::Cover, 300);
                 }
@@ -1026,6 +1066,13 @@ impl App {
                 }
                 st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
                 self.dirty |= topic::ICONS;
+            }
+            Msg::ControlPanel(items) => {
+                if st.control_panel != items {
+                    st.control_panel = items;
+                    self.refresh_search();
+                    self.dirty |= topic::SEARCH;
+                }
             }
             Msg::Apps(v) => {
                 if st.apps == v {
@@ -1274,6 +1321,8 @@ impl App {
         self.start_over();
     }
     pub fn start_over(&mut self) {
+        self.stop_browsing();
+        self.end_peek();
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
@@ -1287,7 +1336,7 @@ impl App {
         } else {
             self.after(Tick::Display, 2000);
             self.failed += 1;
-            if self.failed == GIVE_BACK && !self.run.trial {
+            if self.failed == GIVE_BACK && self.guard.watching() {
                 // Nothing to show, so nobody should have to do without the real one.
                 keys::stop();
                 tray::stop();
@@ -1306,13 +1355,31 @@ impl App {
             self.volume_shown();
         }
     }
+    fn guard_lost(&mut self) {
+        if !self.guard.disconnect() {
+            return;
+        }
+        let _ = crate::recovery::Marker::current().arm();
+        self.cancel(Tick::GuardTimeout);
+        if self.waiting(Tick::ClipOutside) {
+            self.close(false);
+        }
+        self.cancel(Tick::Cover);
+        self.take_keys();
+        tray::stop();
+        self.st.tray.clear();
+        self.reserve();
+        taskbar::give_back(Duration::ZERO);
+        self.dirty |= topic::VIEW;
+        self.say(tr("Taskbar"), tr("Recovery is unavailable. Smooth will use the Windows taskbar."));
+    }
     fn take_keys(&self) {
         let g = &self.st.cfg.general;
-        let on = !self.run.trial && !self.game;
-        let win_only = !self.run.trial && self.game && g.win_key;
+        let on = self.guard.watching() && !self.game;
+        let win_only = self.guard.watching() && self.game && g.win_key;
         keys::WIN_ONLY.store(win_only, Relaxed);
         keys::WIN.store(on && g.win_key, Relaxed);
-        let alt_tab = !self.run.trial && g.alt_tab;
+        let alt_tab = self.guard.watching() && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
         // The list of Windows does the job when ours has nothing to show.
@@ -1329,7 +1396,7 @@ impl App {
     pub fn take_over(&mut self) {
         self.take_keys();
         let g = &self.st.cfg.general;
-        let on = !self.run.trial;
+        let on = self.guard.watching();
         if on && g.replace_taskbar {
             taskbar::hide();
             self.after(Tick::Cover, 500);
@@ -1347,7 +1414,7 @@ impl App {
     fn reserve(&mut self) {
         let c = &self.st.cfg;
         wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
-        let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
+        let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && self.guard.watching();
         for s in &mut self.screens {
             s.reserve(&self.st, on);
         }
@@ -1618,6 +1685,9 @@ impl App {
 
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
+        self.stop_browsing();
+        self.pasting = None;
+        self.cancel(Tick::Paste);
         self.clear_tray_menu();
         self.close_menu();
         self.cancel(Tick::Unhover);
@@ -1672,6 +1742,10 @@ impl App {
                 if front != h {
                     if !self.screens.iter().any(|s| s.input == front) {
                         self.before = front;
+                        if browse_without_focus(&what, front, keys::CLIPS.load(Relaxed)) {
+                            self.browse_clips(front);
+                            return;
+                        }
                     }
                     win::focus(h);
                 }
@@ -1684,6 +1758,7 @@ impl App {
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        self.stop_browsing();
         self.shown.panel = Some(Panel { what, monitor, from });
         self.shown.tip = None;
         self.soft = true;
@@ -1747,6 +1822,8 @@ impl App {
     }
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
+        self.stop_browsing();
+        self.end_peek();
         self.clear_tray_menu();
         self.close_menu();
         self.shown.tip = None;
@@ -1792,6 +1869,7 @@ impl App {
         }
     }
     pub fn open_menu(&mut self, what: What, monitor: isize, x: f32, y: f32) {
+        self.stop_browsing();
         self.clear_tray_menu();
         self.shown.tip = None;
         self.cancel(Tick::Tip);
@@ -2215,6 +2293,10 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.end_peek();
+        if matches!(self.guard, guard::State::Waiting(_)) {
+            let _ = crate::recovery::Marker::current().clear();
+        }
         self.screen_time();
         self.save();
         audio::stop_listening();
@@ -2235,6 +2317,10 @@ impl App {
     pub fn before(&self) -> isize {
         self.before
     }
+}
+
+fn browse_without_focus(panel: &What, target: isize, shortcut_enabled: bool) -> bool {
+    *panel == What::Clips && target != 0 && shortcut_enabled
 }
 
 /// Whether Smooth should step aside for a game.
@@ -2264,6 +2350,14 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win_v_preserves_the_destination_but_search_and_trial_keep_keyboard_access() {
+        assert!(browse_without_focus(&What::Clips, 123, true));
+        assert!(!browse_without_focus(&What::Clips, 0, true));
+        assert!(!browse_without_focus(&What::Clips, 123, false));
+        assert!(!browse_without_focus(&What::Start, 123, true));
+    }
 
     #[test]
     fn step_aside_survives_native_start_menu_until_focus_leaves() {

@@ -158,7 +158,9 @@ goes, and a screenshot that nobody took flies back into the pill.
 
 1. `hide` writes the current state of the taskbar to `taskbar.txt`, then sets it to hide itself and hides its windows. While the file
    exists there is something to put back.
-2. The guard process waits for the main one to end, for whatever reason, and puts it back. It is started by an intermediate process that ends at once,
+2. The detached watcher opens the main process and signals readiness through a private pipe. Only after accepting that signal does the interface
+   take the keys, hide Explorer or reserve space. If ten seconds pass without it, or the pipe closes, Smooth runs beside the Windows taskbar.
+   The guard process waits for the main one to end, for whatever reason, and puts it back. It is started by an intermediate process that ends at once,
    so it does not belong to the process tree of the main one and “End process tree” does not reach it.
    If Explorer is down at that moment, the guard keeps trying for ten minutes.
 3. If both die, the next start (or `smooth --restore`) finds the file.
@@ -272,6 +274,7 @@ In `%LOCALAPPDATA%\Smooth` (or the folder in `SMOOTH_HOME`):
 | `todos.json`, `events.json`, `stash.json`, `screen.json` | your data |
 | `stash` | the pictures that were copied |
 | `taskbar.txt` | there only while the taskbar is hidden |
+| `safe-mode` | prevents normal startup until the user retries. Also present while waiting for the recovery watcher |
 | `timer.json` | there only during an update: the timer that was running |
 | `update.json` | which version ran last, and which one you have been told about |
 | `claude.json` | the last plan limits Claude Code reported |
@@ -282,6 +285,8 @@ Every file is written next to the old one and then swapped in, so a power cut le
 ## Trying things
 
 - `smooth --try` starts beside the taskbar and takes no keys.
+- `smooth --safe-mode` runs beside the Windows taskbar and leaves shortcuts with Windows. Quit Smooth and run `smooth --resume` to retry normal startup.
+- After an early crash with an attached watcher, Smooth restarts in safe mode. After more than a minute, the watcher allows one normal restart. A crash in that restarted session opens safe mode. If startup stops before the watcher is ready, the next launch uses safe mode.
 - `smooth --render <view> out.png [light] [pl|ru] [scale=1.5] [wall=picture.jpg]` paints one view with made-up data and no window: `bar`, `home`,
   `month`, `notes`, `start`, `search`, `clips`, `clips-pictures`, `shot`, `quick`, `wifi`, `sound`, `weather`, `switcher`, `settings-look`, `widget-ai`, `pill-timer`, `update`, `updating`…
 - `smooth --render layers <folder> <view>…` takes views apart: the content without the glass, icons on their own, and `layers.json` with where it all goes.

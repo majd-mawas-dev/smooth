@@ -317,6 +317,21 @@ pub fn move_to(h: isize, l: &Landing) -> bool {
 fn id_of(m: HMONITOR) -> isize {
     m.0 as isize
 }
+/// Temporary taskbar preview without activating or rearranging the user's windows.
+/// Adapted from 4i8's Smooth PR #513. Windows 11 exposes this only by ordinal.
+pub fn peek(target: Option<(isize, isize)>) -> bool {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type Preview = unsafe extern "system" fn(BOOL, HWND, HWND, u32, *const RECT) -> HRESULT;
+    let (window, above) = target.unwrap_or_default();
+    // SAFETY: dwmapi is linked for the lifetime of the process. This assumes the
+    // Windows 11 DwmpActivateLivePreview ABI. No rectangle is passed or retained.
+    unsafe {
+        let Some(entry) = GetModuleHandleW(w!("dwmapi.dll")).ok().and_then(|m| GetProcAddress(m, PCSTR(113 as _))) else { return false };
+        let preview = std::mem::transmute::<unsafe extern "system" fn() -> isize, Preview>(entry);
+        preview(target.is_some().into(), hwnd(window), hwnd(above), 3, std::ptr::null()).is_ok()
+    }
+}
+
 pub fn minimize(h: isize) {
     unsafe {
         // A program that runs as administrator does not take this from us, but it does take the command of its own menu.

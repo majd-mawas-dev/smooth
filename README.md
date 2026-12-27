@@ -38,7 +38,7 @@ notification, a volume change, a microphone or camera in use, a login code to co
 - to-do list, notifications, calendar. “Dentist at 3 pm tomorrow” is enough to add an event.
 
 **What you copied** opens with <kbd>Win</kbd>+<kbd>V</kbd>: texts, links, colours, files, and pictures you can actually see.
-Type to search, arrows to choose, and <kbd>Enter</kbd> puts it right where you were typing. What you use often can be kept for good.
+With Win+V your app keeps focus. Use the arrows to choose and <kbd>Enter</kbd> to paste, or click an item. Click the search box or press <kbd>Ctrl</kbd>+<kbd>F</kbd> to search. What you use often can be kept for good.
 
 **A screenshot** flies into the pill and waits there for a few seconds. Drag it straight into a chat or a folder, or point at it for a
 closer look and draw on it. If you do nothing, it goes away by itself, and is in the list if you need it later.
@@ -47,7 +47,8 @@ closer look and draw on it. If you do nothing, it goes away by itself, and is in
 
 **Start and search** open with the Windows key: apps, Steam games, settings, files, sums, a few words with a meaning
 of their own (`timer 10`, `yt lo-fi`, `gh rust`), and the web. A right click on an app pins it, runs it as administrator, shows where
-its file is, or uninstalls it.
+its file is, or uninstalls it. Search also finds apps by executable name (`cmd`, `regedit`), management consoles (`services.msc`)
+and Control Panel items such as Credential Manager.
 
 **Alt+Tab** shows live windows. Type to filter, press a number to jump, Delete to close.
 
