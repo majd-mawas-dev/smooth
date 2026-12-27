@@ -47,6 +47,7 @@ pub enum Tick {
     Look,
     Cover,
     GuardTimeout,
+    Peek,
     Tip,
     /// The pointer left a preview.
     Unhover,
@@ -176,6 +177,7 @@ pub struct App {
     agents_at: Option<(u64, std::time::SystemTime)>,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
+    pub peeked: Option<isize>,
     /// Where it is, on which input window.
     pub pointer: Option<(isize, f32, f32)>,
     /// Where the last event had it, on the desktop.
@@ -297,6 +299,7 @@ impl App {
             used_up: HashMap::new(),
             agents_at: None,
             hover: None,
+            peeked: None,
             pointer: None,
             last: (0, 0),
             switch_cursor: None,
@@ -441,6 +444,9 @@ impl App {
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
             self.refresh(dirty);
+        }
+        if self.peeked.is_some() && self.peek_target().is_none() {
+            self.end_peek();
         }
         let now = Instant::now();
         let mut next = None::<Instant>;
@@ -624,6 +630,7 @@ impl App {
                 }
             }
             Tick::Tip => self.show_tip(),
+            Tick::Peek => self.peek_now(),
             Tick::Unhover => {
                 if self.soft {
                     self.close(false);
@@ -1296,6 +1303,7 @@ impl App {
         self.start_over();
     }
     pub fn start_over(&mut self) {
+        self.end_peek();
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
@@ -1783,6 +1791,7 @@ impl App {
     }
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
+        self.end_peek();
         self.clear_tray_menu();
         self.close_menu();
         self.shown.tip = None;
@@ -2251,6 +2260,7 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.end_peek();
         self.screen_time();
         self.save();
         audio::stop_listening();
