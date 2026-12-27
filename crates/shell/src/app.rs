@@ -55,6 +55,7 @@ pub enum Tick {
     Passing,
     /// Put what was chosen where the user was writing.
     Paste,
+    ClipOutside,
     /// The picture of a screenshot reaches the pill.
     Land,
     /// What is being dragged hangs straight again.
@@ -604,6 +605,7 @@ impl App {
                 self.dirty |= topic::PILL | topic::NOTES;
             }
             Tick::Paste => self.go_on_pasting(),
+            Tick::ClipOutside => self.check_clip_target(),
             Tick::Land => self.land(),
             Tick::Level => self.level(),
             Tick::Windows => {
@@ -1012,6 +1014,9 @@ impl App {
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Foreground) => {
+                if self.waiting(Tick::ClipOutside) && wins::foreground() != self.before {
+                    self.close(false);
+                }
                 self.tray_foreground(false);
                 if self.game {
                     self.after(Tick::Windows, 40);
@@ -1310,6 +1315,7 @@ impl App {
         self.start_over();
     }
     pub fn start_over(&mut self) {
+        self.stop_browsing();
         self.end_peek();
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.grab = crate::input::Grab::None;
@@ -1348,6 +1354,9 @@ impl App {
             return;
         }
         self.cancel(Tick::GuardTimeout);
+        if self.waiting(Tick::ClipOutside) {
+            self.close(false);
+        }
         self.cancel(Tick::Cover);
         self.take_keys();
         tray::stop();
@@ -1669,6 +1678,9 @@ impl App {
 
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
+        self.stop_browsing();
+        self.pasting = None;
+        self.cancel(Tick::Paste);
         self.clear_tray_menu();
         self.close_menu();
         self.cancel(Tick::Unhover);
@@ -1723,6 +1735,10 @@ impl App {
                 if front != h {
                     if !self.screens.iter().any(|s| s.input == front) {
                         self.before = front;
+                        if browse_without_focus(&what, front, keys::CLIPS.load(Relaxed)) {
+                            self.browse_clips(front);
+                            return;
+                        }
                     }
                     win::focus(h);
                 }
@@ -1735,6 +1751,7 @@ impl App {
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        self.stop_browsing();
         self.shown.panel = Some(Panel { what, monitor, from });
         self.shown.tip = None;
         self.soft = true;
@@ -1798,6 +1815,7 @@ impl App {
     }
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
+        self.stop_browsing();
         self.end_peek();
         self.clear_tray_menu();
         self.close_menu();
@@ -1844,6 +1862,7 @@ impl App {
         }
     }
     pub fn open_menu(&mut self, what: What, monitor: isize, x: f32, y: f32) {
+        self.stop_browsing();
         self.clear_tray_menu();
         self.shown.tip = None;
         self.cancel(Tick::Tip);
@@ -2290,6 +2309,10 @@ impl App {
     }
 }
 
+fn browse_without_focus(panel: &What, target: isize, shortcut_enabled: bool) -> bool {
+    *panel == What::Clips && target != 0 && shortcut_enabled
+}
+
 /// Whether Smooth should step aside for a game.
 /// While already stepped aside, keep hands off as long as a native Windows shell overlay (Start
 /// menu, Search, Task View) holds foreground focus so a second `Win` press closes the native menu
@@ -2317,6 +2340,14 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win_v_preserves_the_destination_but_search_and_trial_keep_keyboard_access() {
+        assert!(browse_without_focus(&What::Clips, 123, true));
+        assert!(!browse_without_focus(&What::Clips, 0, true));
+        assert!(!browse_without_focus(&What::Clips, 123, false));
+        assert!(!browse_without_focus(&What::Start, 123, true));
+    }
 
     #[test]
     fn step_aside_survives_native_start_menu_until_focus_leaves() {

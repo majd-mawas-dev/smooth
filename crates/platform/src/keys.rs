@@ -2,7 +2,7 @@
 //! rest of the program does, typing stays immediate.
 use crate::Post;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering::Relaxed};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
@@ -22,6 +22,9 @@ pub enum Key {
     Search,
     /// Win+V: what was copied.
     Clips,
+    /// Only navigation shortcuts, never text typed into the destination.
+    ClipKey(u16, bool),
+    DismissClips,
     /// Ctrl+Win+V: the volume of each app, and where the sound goes.
     Sound,
     /// Alt+Tab pressed; true goes backwards.
@@ -43,6 +46,8 @@ pub static WIN: AtomicBool = AtomicBool::new(false);
 pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
+/// The window that keeps the keyboard while Win+V shows its list.
+pub static CLIP_TARGET: AtomicIsize = AtomicIsize::new(0);
 pub static NOTES: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while the window switcher is open.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
@@ -115,6 +120,7 @@ struct On {
     clips: bool,
     notes: bool,
     switching: bool,
+    browsing: bool,
     /// Windows refuses the keys we would slip in. Some games see to that, even while they are minimised. Then the only
     /// way to keep its Start menu closed is not to tell it about Win at all.
     deaf: bool,
@@ -241,6 +247,23 @@ impl Machine {
             }
             _ => {}
         }
+        // An Enter held past the panel's closing must never submit text in the destination.
+        if down && was && self.eaten[vk as usize & 255] && matches!(v, VK_RETURN | VK_ESCAPE | VK_DELETE) {
+            return Verdict { swallow: true, ..Verdict::default() };
+        }
+        if down && on.browsing && !self.win && !self.alt && !self.shift && !on.switching {
+            let ctrl = [VK_LCONTROL, VK_RCONTROL, VK_CONTROL].iter().any(|k| self.down[k.0 as usize]);
+            let navigation = matches!(v, VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT | VK_PRIOR | VK_NEXT);
+            if (!ctrl && (navigation || matches!(v, VK_RETURN | VK_ESCAPE | VK_DELETE | VK_TAB))) || (ctrl && matches!(v, VK_F | VK_RETURN | VK_P | VK_HOME | VK_END | VK_TAB)) {
+                return Verdict { swallow: true, mask: false, key: (!was || navigation).then_some(Key::ClipKey(vk, ctrl)) };
+            }
+            // Ordinary input belongs to the original program. Dismiss the overlay
+            // without sending the character to the shell.
+            if !matches!(v, VK_VOLUME_UP | VK_VOLUME_DOWN | VK_VOLUME_MUTE) {
+                out.key = Some(Key::DismissClips);
+                return out;
+            }
+        }
         if on.volume && !self.win {
             let k = match v {
                 VK_VOLUME_UP => Some(Key::VolumeUp),
@@ -338,6 +361,12 @@ pub fn busy() -> bool {
     [VK_LWIN, VK_RWIN, VK_SHIFT, VK_CONTROL, VK_MENU, VK_RETURN, VK_V].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
 }
 
+/// As in PR #943, a manual paste takes precedence over a pending automatic paste.
+pub fn manual_paste() -> bool {
+    // SAFETY: check the high bit only, so old presses do not cancel a later paste.
+    [VK_CONTROL, VK_V].iter().all(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
+}
+
 unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 {
@@ -345,7 +374,9 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             if k.dwExtraInfo != OURS {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let injected = k.flags.contains(LLKHF_INJECTED);
+                let target = CLIP_TARGET.load(Relaxed);
                 let on = On {
+                    browsing: target != 0 && target == crate::wins::foreground() && !injected,
                     win_only: WIN_ONLY.load(Relaxed),
                     win: WIN.load(Relaxed),
                     alt_tab: ALT_TAB.load(Relaxed),
@@ -378,6 +409,9 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         // Before the shell gets to it, so the next key already goes to the switcher.
                         if matches!(key, Key::Switch(_)) {
                             SWITCHING.store(true, Relaxed);
+                        }
+                        if key == Key::DismissClips {
+                            CLIP_TARGET.store(0, Relaxed);
                         }
                         p(key);
                     }
@@ -418,6 +452,7 @@ pub fn start(post: Post<Key>) {
 }
 /// Remove the hook entirely.
 pub fn stop() {
+    CLIP_TARGET.store(0, Relaxed);
     let t = THREAD.load(Relaxed);
     if t != 0 {
         unsafe {
@@ -436,13 +471,39 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On = On { win_only: false, win: true, alt_tab: true, volume: true, clips: true, notes: true, switching: false, deaf: false };
+    const ALL: On = On { win_only: false, win: true, alt_tab: true, volume: true, clips: true, notes: true, switching: false, browsing: false, deaf: false };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on, 0, false)).collect()
     }
     const LWIN: u16 = VK_LWIN.0;
     const ALT: u16 = VK_LMENU.0;
     const TAB: u16 = VK_TAB.0;
+
+    #[test]
+    fn clipboard_routes_only_its_shortcuts_and_keeps_enter_repeats_out_of_the_destination() {
+        let mut m = Machine::default();
+        let list = On { browsing: true, ..ALL };
+        let keys = run(&mut m, &list, &[(VK_DOWN.0, true), (VK_DOWN.0, false), (VK_RETURN.0, true)]);
+        assert_eq!(keys[0].key, Some(Key::ClipKey(VK_DOWN.0, false)));
+        assert!(keys[0].swallow && keys[1].swallow);
+        assert_eq!(keys[2].key, Some(Key::ClipKey(VK_RETURN.0, false)));
+        let rest = run(&mut m, &ALL, &[(VK_RETURN.0, true), (VK_RETURN.0, false), (VK_RETURN.0, true)]);
+        assert!(rest[0].swallow && rest[0].key.is_none() && rest[1].swallow);
+        assert!(!rest[2].swallow);
+    }
+
+    #[test]
+    fn clipboard_search_is_explicit_and_normal_typing_passes_through() {
+        let list = On { browsing: true, ..ALL };
+        let keys = run(&mut Machine::default(), &list, &[(VK_A.0, true), (VK_A.0, false)]);
+        assert_eq!(keys[0].key, Some(Key::DismissClips));
+        assert!(!keys[0].swallow && !keys[1].swallow);
+        let keys = run(&mut Machine::default(), &list, &[(VK_LCONTROL.0, true), (VK_F.0, true)]);
+        assert_eq!(keys[1].key, Some(Key::ClipKey(VK_F.0, true)));
+        assert!(keys[1].swallow);
+        let keys = run(&mut Machine::default(), &list, &[(LWIN, true), (VK_V.0, true)]);
+        assert_eq!(keys[1].key, Some(Key::Clips));
+    }
 
     #[test]
     fn win_alone_opens_start_and_hides_it_from_windows() {
@@ -459,7 +520,7 @@ mod tests {
     }
     #[test]
     fn game_mode_keeps_win_combinations_native() {
-        let on = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, switching: false, deaf: false };
+        let on = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, switching: false, browsing: false, deaf: false };
         for win in [LWIN, VK_RWIN.0] {
             let press = [(win, true), (win, false)];
             assert_eq!(run(&mut Machine::default(), &on, &press)[1], Verdict { swallow: false, mask: true, key: Some(Key::Win) });
@@ -508,7 +569,7 @@ mod tests {
     #[test]
     fn game_switcher_works_with_or_without_start() {
         for win_only in [false, true] {
-            let on = On { win_only, win: false, alt_tab: true, volume: false, clips: false, notes: false, switching: false, deaf: false };
+            let on = On { win_only, win: false, alt_tab: true, volume: false, clips: false, notes: false, switching: false, browsing: false, deaf: false };
             let mut m = Machine::default();
             let start = run(&mut m, &on, &[(ALT, true), (TAB, true)]);
             assert_eq!(start[1], Verdict { swallow: true, mask: false, key: Some(Key::Switch(false)) });
